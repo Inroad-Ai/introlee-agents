@@ -14,7 +14,7 @@ from app.agents.session.agent import AGENT as RESEARCH_SESSION
 from app.catalog.base import MissionContext, MissionResult
 from app.catalog.plan import PlanSpec, validate_plan
 from app.catalog.registry import CATALOG
-from app.connectors.base import ConnectorUnavailable
+from app.connectors.base import NO_CREDITS, OUT_OF_CREDITS, ConnectorUnavailable
 from app.connectors.inroad_api.tools import InroadApi
 from app.context import builder
 from app.core.deps import build_tools
@@ -366,6 +366,7 @@ class GoalCannotSearch(Exception):
 
     def __init__(self, code: str = "") -> None:
         super().__init__(code)
+        self.error_code = code if code == OUT_OF_CREDITS else "goal_cannot_search"
         self.message = _CANNOT_SEARCH.get(
             code, "This goal can't run a search now. Resume it on the goal page, then try again."
         )
@@ -375,6 +376,7 @@ _CANNOT_SEARCH = {
     "founder_product_incomplete": (
         "Add your product, who it is for and where you sell on the goal, then try again."
     ),
+    OUT_OF_CREDITS: NO_CREDITS,
 }
 # Journeys whose own search inroad-api runs, and agents opens a run for.
 _OPENS_RUNS = ("job_seeker", "founder", "meet_people")
@@ -418,7 +420,8 @@ async def _open_search(
     except ConnectorUnavailable as exc:
         if exc.status == 409:
             raise SearchAlreadyRunning from exc
-        if exc.status == 422:
+        # Out of credits must never fall back to the older playbook: that would be free.
+        if exc.status in (402, 422):
             raise GoalCannotSearch(exc.code) from exc
         logger.warning(
             "plan.search_run_unavailable", extra={"extra_fields": {"status": exc.status}}
@@ -430,6 +433,24 @@ async def _open_search(
     if not claimed:
         raise SearchAlreadyRunning
     return run_id
+
+
+async def _pay(
+    api: InroadApi, *, user_id: uuid.UUID, goal_id: uuid.UUID, plan_id: uuid.UUID
+) -> bool:
+    """For a search planned here, which has no run in inroad-api to pay with.
+    False against an inroad-api that does not charge yet.
+    shortcut: a plan whose worker dies is never given back; have the sweep that marks plans
+    abandoned return it if that turns out to happen."""
+    try:
+        await api.charge_plan(user_id, goal_id, plan_id)
+    except ConnectorUnavailable as exc:
+        if exc.status == 402:
+            raise GoalCannotSearch(exc.code) from exc
+        if exc.status == 404:
+            return False
+        raise
+    return True
 
 
 def outcome_of(
@@ -488,6 +509,7 @@ async def execute(
     status: str = "failed"
     error_code: str | None = "plan_error"
     outcome = "This work stopped with an error. Try again in a moment."
+    paid = False
     try:
         pack = await builder.build(db, tools.api, user_id)
         goal = pack.goal(goal_id)
@@ -496,16 +518,19 @@ async def execute(
             raise LookupError("goal not found")
         journey = str(goal.get("journey") or "")
         annotate_job(journey=journey, goal_id=goal_id, goal_title=goal.get("title"))
-        if api_run_id is None and request is None and journey in _OPENS_RUNS and goal_id:
-            api_run_id = await _open_search(
-                db,
-                tools.api,
-                user_id=user_id,
-                plan_id=plan_id,
-                goal_id=goal_id,
-                journey=journey,
-                trigger=trigger,
-            )
+        if api_run_id is None and journey in _OPENS_RUNS and goal_id:
+            if request is None:
+                api_run_id = await _open_search(
+                    db,
+                    tools.api,
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    goal_id=goal_id,
+                    journey=journey,
+                    trigger=trigger,
+                )
+            if api_run_id is None:
+                paid = await _pay(tools.api, user_id=user_id, goal_id=goal_id, plan_id=plan_id)
         past, tried = await _past(db, user_id, goal_id)
         pressed = (
             trigger == PRESSED
@@ -644,7 +669,7 @@ async def execute(
         status, error_code = "cancelled", "search_running"
         outcome = "A search for this goal is already running. Its companies show when it ends."
     except GoalCannotSearch as exc:
-        error_code = "goal_cannot_search"
+        error_code = exc.error_code
         outcome = exc.message
     except Exception as exc:  # noqa: BLE001 - recorded on the plan and the run
         logger.warning("plan.failed", extra={"extra_fields": exception_fields(exc)})
@@ -659,6 +684,8 @@ async def execute(
             await db.commit()
 
         await _quietly("end_plan", end)
+        if paid and status != "completed":
+            await _quietly("give_back", lambda: tools.api.give_back_plan(user_id, goal_id, plan_id))
         if api_run_id is not None:
             run_id = api_run_id
             await _quietly(
