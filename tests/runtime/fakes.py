@@ -3,6 +3,8 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from app.connectors.base import ConnectorUnavailable
+
 
 class FakeSourcing:
     web_results: list[dict[str, Any]] = [
@@ -72,6 +74,8 @@ class FakeApi:
         self.looked_up: list[str | None] = []
         self.accepted_details: list[list[str]] = []
         self.found: dict[str, Any] = {"status": "ready", "suggestions": []}
+        self.charged: list[uuid.UUID] = []
+        self.charge_answer: ConnectorUnavailable | None = None
 
     async def context(self, user_id: uuid.UUID) -> dict[str, Any]:
         return {
@@ -96,6 +100,14 @@ class FakeApi:
                 }
             ],
         }
+
+    async def charge_plan(self, user_id: uuid.UUID, goal_id: Any, plan_id: uuid.UUID) -> None:
+        if self.charge_answer is not None:
+            raise self.charge_answer
+        self.charged.append(plan_id)
+
+    async def give_back_plan(self, user_id: uuid.UUID, goal_id: Any, plan_id: uuid.UUID) -> None:
+        self.charged.remove(plan_id)
 
     async def llm_choice(self, user_id: uuid.UUID, purpose: str) -> dict[str, Any]:
         return {"source": "platform"}

@@ -161,7 +161,7 @@ async def test_a_goal_that_cannot_search_says_so(db_session, log, monkeypatch):
     assert api.finished == [] and api.stages == []
 
 
-@pytest.mark.parametrize("answer", [404, 503])
+@pytest.mark.parametrize("answer", [404, 429, 503])
 async def test_an_inroad_api_that_cannot_open_a_run_gets_the_older_plan(
     db_session, log, monkeypatch, answer
 ):
@@ -173,6 +173,7 @@ async def test_an_inroad_api_that_cannot_open_a_run_gets_the_older_plan(
     assert await runs_service.execute(db_session, log, plan_id=plan.id, user_id=user) == (
         "completed"
     )
+    assert api.charged == [plan.id]  # the older plan is the same search, so it costs the same
     row = await repository.get_plan(db_session, user_id=user, plan_id=plan.id)
     assert row is not None and row.api_run_id is None
     assert [m["agent"] for m in row.plan["missions"]][0] == "role_scout"
@@ -189,3 +190,70 @@ async def test_a_project_request_keeps_its_own_plan(db_session, log, monkeypatch
         db_session, log, plan_id=plan.id, user_id=user, request="10 more like acme"
     )
     assert api.opened == 0
+
+
+def _out_of_credits() -> ConnectorUnavailable:
+    return ConnectorUnavailable("inroad-api answered 402", status=402, code="out_of_credits")
+
+
+async def test_a_search_without_credits_stops_and_never_runs_the_older_plan(
+    db_session, log, monkeypatch
+):
+    user, goal_id = uuid.uuid4(), uuid.uuid4()
+    api = _Api(goal_id, uuid.uuid4())
+    _tools(monkeypatch, api)
+
+    async def refused(user_id: uuid.UUID, goal_id: Any) -> uuid.UUID:
+        raise _out_of_credits()
+
+    monkeypatch.setattr(api, "open_job_search_run", refused)
+    api.charge_answer = _out_of_credits()
+    for request in (None, "10 more like acme"):
+        plan = await _plan(db_session, user, goal_id)
+        status = await runs_service.execute(
+            db_session, log, plan_id=plan.id, user_id=user, request=request
+        )
+        row = await repository.get_plan(db_session, user_id=user, plan_id=plan.id)
+        assert status == "failed"
+        assert row is not None and row.error_code == "out_of_credits" and not row.plan
+        assert "Get credits" in (await _finished(log, plan.id)).summary
+    assert api.saved == [] and api.charged == []
+
+
+async def test_a_request_is_paid_for_and_given_back_when_it_fails(db_session, log, monkeypatch):
+    user, goal_id = uuid.uuid4(), uuid.uuid4()
+    api = _Api(goal_id, uuid.uuid4())
+    _tools(monkeypatch, api)
+
+    async def run(plan_id: uuid.UUID) -> str:
+        return await runs_service.execute(
+            db_session, log, plan_id=plan_id, user_id=user, request="10 more like acme"
+        )
+
+    done = (await _plan(db_session, user, goal_id)).id
+    failing = (await _plan(db_session, user, goal_id)).id
+    assert await run(done) == "completed"
+    assert api.charged == [done]
+
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        assert failing in api.charged
+        raise RuntimeError("planner down")
+
+    monkeypatch.setattr(runs_service, "make_plan", broken)
+    assert await run(failing) == "failed"
+    assert api.charged == [done]
+
+
+async def test_an_inroad_api_that_does_not_charge_yet_still_runs_requests(
+    db_session, log, monkeypatch
+):
+    user, goal_id = uuid.uuid4(), uuid.uuid4()
+    api = _Api(goal_id, uuid.uuid4())
+    api.charge_answer = ConnectorUnavailable("inroad-api answered 404", status=404)
+    _tools(monkeypatch, api)
+    plan = await _plan(db_session, user, goal_id)
+
+    status = await runs_service.execute(
+        db_session, log, plan_id=plan.id, user_id=user, request="10 more like acme"
+    )
+    assert status == "completed"

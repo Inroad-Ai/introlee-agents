@@ -34,6 +34,7 @@ from app.agents.fit_judge.agent import (
 from app.agents.industry_map import agent as industry_map
 from app.agents.outreach_writer import agent as outreach_writer
 from app.agents.session.agent import plain_url
+from app.connectors.base import NO_CREDITS, OUT_OF_CREDITS, ConnectorUnavailable
 from app.connectors.inroad_api.tools import DraftRefused, NotSupported
 from app.context.builder import ContextPack
 from app.conversations import approvals
@@ -861,7 +862,13 @@ def build_tools(d: TurnDeps) -> list[BaseTool]:
         async with d.emitter.tool("research_company", "Researching the company", domain) as tool:
             brief = await d.tools.api.company_brief(d.user_id, gid, domain)
             if not brief.get("researched"):
-                await d.tools.api.start_company_research(d.user_id, gid, domain)
+                try:
+                    await d.tools.api.start_company_research(d.user_id, gid, domain)
+                except ConnectorUnavailable as exc:
+                    if exc.code != OUT_OF_CREDITS:
+                        raise
+                    tool.done("Not researched")
+                    return NO_CREDITS
                 await tool.update("Starting research")
                 seen, shown = 0, set()
                 loop = asyncio.get_running_loop()

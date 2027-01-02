@@ -20,9 +20,10 @@ from app.memory.models import Episode, MemoryFact
 from app.projects.models import Project
 from app.runs.models import Artifact, Mission, Plan
 from tests.observability.conftest import langsmith
+from tests.runtime.conftest import redis
 from tests.support.service_tokens import Issuer, bearer
 
-__all__ = ["langsmith"]
+__all__ = ["langsmith", "redis"]
 
 TABLES = (
     Plan,
@@ -40,6 +41,12 @@ STRANGER = Issuer("inroad-web", "k-web")
 
 def _config(thread_id: str) -> dict:
     return {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+
+
+@pytest.fixture(autouse=True)
+def _redis(redis, monkeypatch) -> None:
+    """Erasing clears their kept tailored resumes, so it always needs Redis."""
+    monkeypatch.setattr(app.state, "redis", redis, raising=False)
 
 
 @pytest_asyncio.fixture
@@ -106,11 +113,13 @@ async def test_untrusted_issuer_is_401(api_client):
     assert response.status_code == 401
 
 
-async def test_erases_only_that_user(api_client, db_session, saver):
+async def test_erases_only_that_user(api_client, db_session, saver, redis):
     gone, kept = uuid.uuid4(), uuid.uuid4()
     gone_thread, kept_thread = f"t-{gone}", f"t-{kept}"
     await _seed(db_session, gone, gone_thread)
     await _seed(db_session, kept, kept_thread)
+    for user in (gone, kept):
+        await redis.hset(f"agents:tailored:{user}", "job", "{}")
     for thread in (gone_thread, kept_thread):
         await saver.aput(_config(thread), empty_checkpoint(), {}, {})
     try:
@@ -121,6 +130,7 @@ async def test_erases_only_that_user(api_client, db_session, saver):
         assert await _counts(db_session, kept) == [1] * len(TABLES)
         assert await saver.aget_tuple(_config(gone_thread)) is None
         assert await saver.aget_tuple(_config(kept_thread)) is not None
+        assert [await redis.exists(f"agents:tailored:{u}") for u in (gone, kept)] == [0, 1]
     finally:
         await delete_threads(saver, [gone_thread, kept_thread])
 
