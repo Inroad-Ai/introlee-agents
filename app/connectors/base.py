@@ -28,6 +28,14 @@ IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 MAX_ATTEMPTS = 3
 
 
+# inroad-api's 402 code, and how we say it.
+OUT_OF_CREDITS = "out_of_credits"
+NO_CREDITS = (
+    "You have no free runs or credits left for this. Get credits or Pro in Settings, "
+    "then try again."
+)
+
+
 class ConnectorUnavailable(RuntimeError):
     """The service could not be reached or kept failing. Never carries the
     upstream body, which can echo user data or internals; only its status."""

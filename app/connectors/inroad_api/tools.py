@@ -531,6 +531,18 @@ class InroadApi:
         )
         return list(body["company_ids"])
 
+    async def charge_plan(self, user_id: uuid.UUID, goal_id: Any, plan_id: uuid.UUID) -> None:
+        """Pays for a search that has no run in inroad-api. 402 when the person cannot."""
+        await self._json(
+            "POST", self._charge_path(user_id, goal_id, plan_id), scope=WRITE, idempotent=True
+        )
+
+    async def give_back_plan(self, user_id: uuid.UUID, goal_id: Any, plan_id: uuid.UUID) -> None:
+        await self._json("DELETE", self._charge_path(user_id, goal_id, plan_id), scope=WRITE)
+
+    def _charge_path(self, user_id: Any, goal_id: Any, plan_id: Any) -> str:
+        return f"/internal/v1/users/{user_id}/goals/{goal_id}/plans/{plan_id}/charge"
+
     async def finish_run(
         self, run_id: uuid.UUID, user_id: uuid.UUID, status: str, error_code: str | None = None
     ) -> None:

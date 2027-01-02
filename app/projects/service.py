@@ -15,7 +15,7 @@ from typing import Any, Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.fit_judge.agent import country_of
-from app.connectors.base import ConnectorUnavailable
+from app.connectors.base import NO_CREDITS, OUT_OF_CREDITS, ConnectorUnavailable
 from app.core.logging import exception_fields
 from app.projects import repository
 from app.projects.models import Project
@@ -181,6 +181,12 @@ async def _nothing_new(
     has, carry on with the goal's saved matches; otherwise stop and say why."""
     payload: dict[str, Any] = {}
     if project.plan_id is not None:
+        plan = await runs_repository.get_plan(db, user_id=project.user_id, plan_id=project.plan_id)
+        if plan is not None and plan.error_code == OUT_OF_CREDITS:
+            project.status, project.error_code = "failed", OUT_OF_CREDITS
+            project.note = NO_CREDITS
+            await db.commit()
+            return []
         payload = await runs_repository.latest_payload(
             db, user_id=project.user_id, plan_id=project.plan_id, agent="fit_judge"
         )

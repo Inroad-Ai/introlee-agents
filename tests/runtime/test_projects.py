@@ -328,3 +328,33 @@ async def _context(profile: dict, saved: list[dict]) -> dict:
 def test_the_note_names_the_places_the_person_left_out():
     note = service.nothing_note({"excluded_place": 4}, has_location=True)
     assert note == "4 results were found but none fit the places you left out."
+
+
+async def test_a_project_without_credits_says_so(db_session, log, redis, monkeypatch):
+    async def search(db, log, project, capability, request):
+        plan = await service.runs_repository.create_plan(
+            db,
+            user_id=project.user_id,
+            goal_id=project.goal_id,
+            api_run_id=None,
+            trigger="project",
+            goal_intent_version=None,
+        )
+        await service.runs_repository.end_plan(
+            db,
+            user_id=project.user_id,
+            plan_id=plan.id,
+            status="failed",
+            error_code="out_of_credits",
+        )
+        project.plan_id = plan.id
+        return []
+
+    monkeypatch.setattr(service, "_run_search", search)
+    project = await service.create(
+        db_session, _Arq(), redis, user_id=uuid.uuid4(), goal=_goal(), request="x", capability="c"
+    )
+
+    assert await service.advance(db_session, log, redis, _Api(), FakeSourcing(), project) == "stop"
+    assert (project.status, project.error_code) == ("failed", "out_of_credits")
+    assert "Get credits" in (project.note or "")

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Protocol
 
-from app.connectors.base import ConnectorUnavailable
+from app.connectors.base import NO_CREDITS, OUT_OF_CREDITS, ConnectorUnavailable
 
 OUTREACH_WAIT_SECONDS = 120
 OUTREACH_POLL_SECONDS = 2.0
@@ -50,6 +50,8 @@ async def written_by_api(
                 raise DraftNotWritten("The draft is still being written. Ask again in a minute.")
             await asyncio.sleep(OUTREACH_POLL_SECONDS)
     except ConnectorUnavailable as exc:
+        if exc.code == OUT_OF_CREDITS:
+            raise DraftNotWritten(NO_CREDITS) from exc
         raise DraftNotWritten("The message could not be written right now.") from exc
     email = next((d for d in result.get("drafts", []) if d.get("channel") == "email"), None)
     if email is None:
