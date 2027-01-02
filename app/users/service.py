@@ -16,6 +16,7 @@ from app.observability import repository as observability_repository
 from app.projects import repository as projects_repository
 from app.projects import service as projects_service
 from app.runs import repository as runs_repository
+from app.tailor import service as tailor_service
 
 
 async def erase(
@@ -34,6 +35,7 @@ async def erase(
         await projects_service.forget_capabilities(
             redis, await projects_repository.ids_for_user(db, user_id)
         )
+        await tailor_service.forget(redis, user_id)
     await runs_repository.delete_for_user(db, user_id)
     await projects_repository.delete_for_user(db, user_id)
     await memory_repository.delete_for_user(db, user_id)

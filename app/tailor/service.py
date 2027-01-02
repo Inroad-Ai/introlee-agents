@@ -1,8 +1,10 @@
 """Tailoring runs in the worker; its status and result wait in Redis for a
-day, readable only by the person it is for."""
+day, readable only by the person it is for. The finished version is kept longer
+and shown again until the resume or the role changes."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import uuid
@@ -19,6 +21,7 @@ from app.observability.context import mark_job_error
 logger = logging.getLogger(__name__)
 
 TTL_SECONDS = 24 * 3600
+KEPT_SECONDS = 90 * 24 * 3600
 Writer = Callable[[dict[str, Any]], Awaitable[Any]]
 
 
@@ -45,6 +48,39 @@ async def read(redis: Redis, *, job_id: str, user_id: uuid.UUID) -> dict[str, An
     if data.pop("user_id") != str(user_id):
         return None
     return data
+
+
+def _kept_key(user_id: uuid.UUID) -> str:
+    return f"agents:tailored:{user_id}"
+
+
+def _made_from(data: dict[str, Any]) -> str:
+    """What the suggestions depend on. The company's description is left out: reading the
+    company again can reword it without changing the job."""
+    role = {k: data["role"].get(k) for k in ("title", "skills")}
+    text = json.dumps([role, data.get("resume")], sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+async def _kept(
+    redis: Redis, *, user_id: uuid.UUID, job: str, made_from: str
+) -> dict[str, Any] | None:
+    raw = await redis.hget(_kept_key(user_id), job)  # type: ignore[misc]
+    found: dict[str, Any] = json.loads(raw) if raw else {}
+    return found.get("tailoring") if found.get("made_from") == made_from else None
+
+
+async def _keep(
+    redis: Redis, *, user_id: uuid.UUID, job: str, made_from: str, tailoring: dict[str, Any]
+) -> None:
+    key = _kept_key(user_id)
+    saved = json.dumps({"made_from": made_from, "tailoring": tailoring})
+    await redis.hset(key, job, saved)  # type: ignore[misc]
+    await redis.expire(key, KEPT_SECONDS)
+
+
+async def forget(redis: Redis, user_id: uuid.UUID) -> None:
+    await redis.delete(_kept_key(user_id))
 
 
 async def run(
@@ -76,25 +112,31 @@ async def run(
                 f"{counted(len(resume.get('work_history') or []), 'role')}, "
                 f"{counted(len(resume.get('skills') or []), 'skill')}"
             )
-        async with log.step("Matching each requirement to your experience") as step:
-            found = await write(data)
-            step.detail = counted(len(found.requirements), "requirement") + " checked"
-        async with log.step("Checking every edit against your resume") as step:
-            # Grounded here too, so nothing reaches the person that is not on the resume.
-            kept = resume_tailor.ground(found, data)
-            dropped = len(found.changes) - len(kept.changes)
-            step.detail = f"kept {len(kept.changes)} of {counted(len(found.changes), 'edit')}"
-            if dropped:
-                step.detail += (
-                    ": the other is not on your resume"
-                    if dropped == 1
-                    else f": {dropped} others are not on your resume"
-                )
+        made_from = _made_from(data)
+        job = f"{goal_id}:{company_id}:{role or ''}"
+        tailoring = await _kept(redis, user_id=user_id, job=job, made_from=made_from)
+        if tailoring is None:
+            async with log.step("Matching each requirement to your experience") as step:
+                found = await write(data)
+                step.detail = counted(len(found.requirements), "requirement") + " checked"
+            async with log.step("Checking every edit against your resume") as step:
+                # Grounded here too, so nothing reaches the person that is not on the resume.
+                kept = resume_tailor.ground(found, data)
+                dropped = len(found.changes) - len(kept.changes)
+                step.detail = f"kept {len(kept.changes)} of {counted(len(found.changes), 'edit')}"
+                if dropped:
+                    step.detail += (
+                        ": the other is not on your resume"
+                        if dropped == 1
+                        else f": {dropped} others are not on your resume"
+                    )
+            tailoring = kept.model_dump()
+            await _keep(redis, user_id=user_id, job=job, made_from=made_from, tailoring=tailoring)
         result = {
             "role": data["role"]["title"],
             "roles": data.get("roles", []),
             "url": data["role"].get("url"),
-            **kept.model_dump(),
+            **tailoring,
         }
         await _set(redis, job_id, user_id, status="done", result=result, steps=log.steps)
     except Exception as exc:  # noqa: BLE001 - the person sees a plain failure, not the cause
